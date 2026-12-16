@@ -39,13 +39,19 @@
       flex-wrap: wrap;
     }
     .title-block h1 { margin: 0; font-size: 18px; letter-spacing: 0.3px; }
+    .status-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 5px;
+    }
     .status {
       display: inline-flex;
       align-items: center;
       gap: 6px;
       font-size: 13px;
       color: var(--muted);
-      margin-top: 4px;
     }
     .dot {
       width: 10px; height: 10px; border-radius: 50%;
@@ -53,6 +59,24 @@
       display: inline-block;
     }
     .dot.on { background: var(--green); box-shadow: 0 0 8px var(--green); }
+
+    .bat-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: #0f172a;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .bat-pill.ok  { color: var(--green); border-color: rgba(34, 197, 94, 0.45); }
+    .bat-pill.mid { color: var(--amber); border-color: rgba(245, 158, 11, 0.45); }
+    .bat-pill.low { color: var(--red);   border-color: rgba(239, 68, 68, 0.55); }
+
     button {
       border: 1px solid var(--border);
       background: #0f172a;
@@ -99,12 +123,13 @@
     canvas { width: 100%; height: 100%; display: block; }
 
     .toolbar {
-      display: flex;
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
       gap: 8px;
-      flex-wrap: wrap;
       margin-top: 10px;
     }
-    .toolbar button { flex: 1 1 auto; padding: 8px 10px; font-size: 13px; }
+    .toolbar button { padding: 9px 10px; font-size: 13px; }
+    .toolbar .span2 { grid-column: span 2; }
 
     .sec-title {
       font-size: 13px;
@@ -174,9 +199,12 @@
   <div class="card header">
     <div class="title-block">
       <h1>MMT Ultra — nRF52840</h1>
-      <div class="status">
-        <span class="dot" id="statusDot"></span>
-        <span id="statusText">Отключено</span>
+      <div class="status-row">
+        <div class="status">
+          <span class="dot" id="statusDot"></span>
+          <span id="statusText">Отключено</span>
+        </div>
+        <div class="bat-pill" id="batPill">🔋 —% (— В)</div>
       </div>
     </div>
     <button id="btnConnect" class="primary">Подключить BLE</button>
@@ -207,9 +235,10 @@
 
     <div class="toolbar">
       <button id="btnScale" class="active">Автомасштаб</button>
+      <button id="btnSpeed">Скорость: Средне (2с)</button>
       <button id="btnTare">Тара (0)</button>
       <button id="btnPause">Пауза</button>
-      <button id="btnClear">Сброс</button>
+      <button id="btnClear" class="span2">Сброс</button>
     </div>
   </div>
 
@@ -258,8 +287,8 @@
 <script>
 (() => {
   const UART_SERVICE = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
-  const UART_RX_CHAR = '6e400002-b5a3-f393-e0a9-e50e24dcca9e'; // Write to nRF52840
-  const UART_TX_CHAR = '6e400003-b5a3-f393-e0a9-e50e24dcca9e'; // Notify from nRF52840
+  const UART_RX_CHAR = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+  const UART_TX_CHAR = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
 
   let device = null;
   let rxChar = null;
@@ -267,7 +296,14 @@
   let rxBuffer = '';
   let writeQueue = Promise.resolve();
 
-  const MAX_POINTS = 240;
+  const SPEED_MODES = [
+    { label: 'Средне (2с)', points: 100 },
+    { label: 'Быстро (1.2с)', points: 60 },
+    { label: 'Медленно (5с)', points: 240 }
+  ];
+  let speedIdx = 0;
+  let maxPoints = SPEED_MODES[0].points;
+
   let data = [];
   let autoScale = true;
   let paused = false;
@@ -279,6 +315,7 @@
   const $ = id => document.getElementById(id);
   const statusDot = $('statusDot');
   const statusText = $('statusText');
+  const batPill = $('batPill');
   const btnConnect = $('btnConnect');
   const logBox = $('logBox');
 
@@ -287,11 +324,23 @@
     logBox.textContent = `[${t}] ${msg}\n` + logBox.textContent.slice(0, 1200);
   }
 
+  function updateBattery(volts, pct) {
+    if (Number.isNaN(volts) || Number.isNaN(pct)) return;
+    batPill.textContent = `🔋 ${pct}% (${volts.toFixed(2)} В)`;
+    batPill.className = 'bat-pill ' + (pct >= 45 ? 'ok' : pct >= 20 ? 'mid' : 'low');
+  }
+
+  function resetBatteryUI() {
+    batPill.textContent = '🔋 —% (— В)';
+    batPill.className = 'bat-pill';
+  }
+
   function setConnectedUI(connected, name = '') {
     statusDot.classList.toggle('on', connected);
     statusText.textContent = connected ? `Подключено: ${name || 'MMT_nRF52840'}` : 'Отключено';
     btnConnect.textContent = connected ? 'Отключить' : 'Подключить BLE';
     btnConnect.className = connected ? 'danger' : 'primary';
+    if (!connected) resetBatteryUI();
   }
 
   async function sendCmd(cmd) {
@@ -328,6 +377,13 @@
     for (const raw of lines) {
       const line = raw.trim();
       if (!line) continue;
+      if (line.startsWith('B:')) {
+        const parts = line.slice(2).split(',');
+        if (parts.length >= 2) {
+          updateBattery(parseFloat(parts[0]), parseInt(parts[1], 10));
+        }
+        continue;
+      }
       if (line.startsWith('#')) {
         addLog(`Плата: ${line}`);
         continue;
@@ -337,7 +393,7 @@
         lastValue = val;
         if (!paused) {
           data.push(val);
-          if (data.length > MAX_POINTS) data.shift();
+          while (data.length > maxPoints) data.shift();
           if (peakVal === null || val > peakVal) peakVal = val;
           if (minVal === null || val < minVal) minVal = val;
         }
@@ -450,6 +506,14 @@
     $('btnScale').classList.toggle('active', autoScale);
   });
 
+  $('btnSpeed').addEventListener('click', () => {
+    speedIdx = (speedIdx + 1) % SPEED_MODES.length;
+    const mode = SPEED_MODES[speedIdx];
+    maxPoints = mode.points;
+    if (data.length > maxPoints) data = data.slice(-maxPoints);
+    $('btnSpeed').textContent = 'Скорость: ' + mode.label;
+  });
+
   $('btnTare').addEventListener('click', () => {
     if (lastValue !== null) {
       baseline = lastValue;
@@ -503,7 +567,6 @@
       if (yMax - yMin < 20) yMax = Math.min(4095, yMin + 20);
     }
 
-    // Grid lines
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.18)';
     ctx.fillStyle = '#94a3b8';
     ctx.font = '11px sans-serif';
@@ -519,7 +582,6 @@
       ctx.fillText(String(val), 6, y + 4);
     }
 
-    // Baseline line if tare set
     if (baseline > 0 && baseline >= yMin && baseline <= yMax) {
       const by = 14 + (h - 28) * (1 - (baseline - yMin) / (yMax - yMin));
       ctx.save();
@@ -532,7 +594,6 @@
       ctx.restore();
     }
 
-    // Signal curve
     if (data.length > 1) {
       ctx.strokeStyle = '#38bdf8';
       ctx.lineWidth = 2.2;
@@ -540,7 +601,7 @@
       const plotW = w - 50;
       const plotH = h - 28;
       for (let i = 0; i < data.length; i++) {
-        const x = 42 + (i / (MAX_POINTS - 1)) * plotW;
+        const x = 42 + (i / (maxPoints - 1)) * plotW;
         const norm = (data[i] - yMin) / (yMax - yMin);
         const y = 14 + plotH * (1 - Math.max(0, Math.min(1, norm)));
         if (i === 0) ctx.moveTo(x, y);
