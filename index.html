@@ -1,321 +1,558 @@
-#include <Arduino.h>
-#include <bluefruit.h>
-
-// === Пины Super nRF52840 (Seeed XIAO nRF52840) ===
-#define SENSOR_PIN     A0   // Площадка 002 (P0.02): катод PMEG4020ER + 47 кОм / 47 нФ
-#define PIEZO_TX_PIN   D6   // Площадка 111 (P1.11): ШИМ 25 кГц -> 100–220 Ом -> TX пьезодиск
-#define PGA_CS_PIN     D7   // Площадка 112 (P1.12): PGA112 нога 9 (CS)
-#define PGA_SCK_PIN    D8   // Площадка 113 (P1.13): PGA112 нога 7 (SCLK)
-#define PGA_DIO_PIN    D10  // Площадка 115 (P1.15): PGA112 нога 8 (DIO)
-
-// Команды сна PGA112 по даташиту TI SBOS424
-#define PGA_CMD_SDN_EN   0xE1F1
-#define PGA_CMD_SDN_DIS  0xE100
-
-// Рабочие параметры по умолчанию
-static uint32_t currentFreqHz   = 25000;
-static uint8_t  currentGainCode = 3; // 0:x1, 1:x2, 2:x4, 3:x8, 4:x16, 5:x32, 6:x64, 7:x128
-static const uint8_t GAIN_TABLE[8] = {1, 2, 4, 8, 16, 32, 64, 128};
-
-// Буфер в RAM для EasyDMA аппаратного ШИМ
-static uint16_t pwmSeq[1];
-
-BLEUart bleuart;
-bool deviceAwake = false;
-unsigned long lastSendMs = 0;
-unsigned long lastLedMs  = 0;
-bool ledState = false;
-
-char bleRxBuf[32];
-uint8_t bleRxIdx = 0;
-
-char usbRxBuf[32];
-uint8_t usbRxIdx = 0;
-
-// ---------------------------------------------------------
-// Управление светодиодами (активный LOW -> HIGH выключает)
-// ---------------------------------------------------------
-void ledsOff() {
-  digitalWrite(LED_RED, HIGH);
-  digitalWrite(LED_GREEN, HIGH);
-  digitalWrite(LED_BLUE, HIGH);
-}
-
-// ---------------------------------------------------------
-// Аппаратный генератор ШИМ на NRF_PWM1 (0 = стоп, 1..40 кГц)
-// ---------------------------------------------------------
-void applyPiezoFrequency(uint32_t freqHz) {
-  NRF_PWM1->TASKS_STOP = 1;
-  delayMicroseconds(200);
-
-  if (freqHz == 0) {
-    NRF_PWM1->ENABLE = (PWM_ENABLE_ENABLE_Disabled << PWM_ENABLE_ENABLE_Pos);
-    pinMode(PIEZO_TX_PIN, OUTPUT);
-    digitalWrite(PIEZO_TX_PIN, LOW);
-    return;
-  }
-
-  if (freqHz < 1000)  freqHz = 1000;
-  if (freqHz > 40000) freqHz = 40000;
-
-  uint32_t countertop = 16000000UL / freqHz;
-  if (countertop > 32767) countertop = 32767;
-  pwmSeq[0] = (uint16_t)(countertop / 2) | 0x8000; // Скважность 50%
-
-  NRF_PWM1->PSEL.OUT[0] = g_ADigitalPinMap[PIEZO_TX_PIN];
-  NRF_PWM1->ENABLE      = (PWM_ENABLE_ENABLE_Enabled << PWM_ENABLE_ENABLE_Pos);
-  NRF_PWM1->COUNTERTOP  = countertop;
-  NRF_PWM1->SEQ[0].PTR  = (uint32_t)pwmSeq;
-  NRF_PWM1->SEQ[0].CNT  = 1;
-  NRF_PWM1->TASKS_SEQSTART[0] = 1;
-}
-
-void setPiezoFrequency(uint32_t freqHz) {
-  if (freqHz > 0) {
-    if (freqHz < 1000)  freqHz = 1000;
-    if (freqHz > 40000) freqHz = 40000;
-  }
-  currentFreqHz = freqHz;
-  if (deviceAwake) {
-    applyPiezoFrequency(currentFreqHz);
-  }
-}
-
-void initPiezoPWM() {
-  pinMode(PIEZO_TX_PIN, OUTPUT);
-  digitalWrite(PIEZO_TX_PIN, LOW);
-
-  NRF_PWM1->PSEL.OUT[0] = g_ADigitalPinMap[PIEZO_TX_PIN];
-  NRF_PWM1->SHORTS      = 0;
-  NRF_PWM1->MODE        = (PWM_MODE_UPDOWN_Up << PWM_MODE_UPDOWN_Pos);
-  NRF_PWM1->PRESCALER   = (PWM_PRESCALER_PRESCALER_DIV_1 << PWM_PRESCALER_PRESCALER_Pos);
-  NRF_PWM1->LOOP        = (PWM_LOOP_CNT_Disabled << PWM_LOOP_CNT_Pos);
-  NRF_PWM1->DECODER     = (PWM_DECODER_LOAD_Common << PWM_DECODER_LOAD_Pos) |
-                          (PWM_DECODER_MODE_RefreshCount << PWM_DECODER_MODE_Pos);
-  NRF_PWM1->SEQ[0].REFRESH  = 0;
-  NRF_PWM1->SEQ[0].ENDDELAY = 0;
-}
-
-// ---------------------------------------------------------
-// Управление PGA112 по 3-проводному SPI (Mode 0, 16 бит)
-// ---------------------------------------------------------
-void pgaWrite16(uint16_t word) {
-  digitalWrite(PGA_CS_PIN, LOW);
-  delayMicroseconds(1);
-
-  for (int8_t bit = 15; bit >= 0; bit--) {
-    digitalWrite(PGA_DIO_PIN, (word & (1U << bit)) ? HIGH : LOW);
-    delayMicroseconds(1);
-    digitalWrite(PGA_SCK_PIN, HIGH);
-    delayMicroseconds(1);
-    digitalWrite(PGA_SCK_PIN, LOW);
-  }
-
-  delayMicroseconds(1);
-  digitalWrite(PGA_CS_PIN, HIGH);
-  digitalWrite(PGA_DIO_PIN, LOW);
-}
-
-void setPgaGainCode(uint8_t gainCode) {
-  if (gainCode > 7) gainCode = 7;
-  currentGainCode = gainCode;
-  if (deviceAwake) {
-    // 0x2A = Write, старшие 4 бита = Gain, младшие 4 бита = канал CH1 (0x01)
-    uint16_t cmd = 0x2A00 | ((uint16_t)gainCode << 4) | 0x01;
-    pgaWrite16(cmd);
-  }
-}
-
-void setPgaGainMultiplier(int mult) {
-  uint8_t code = 0;
-  if      (mult >= 128) code = 7;
-  else if (mult >= 64)  code = 6;
-  else if (mult >= 32)  code = 5;
-  else if (mult >= 16)  code = 4;
-  else if (mult >= 8)   code = 3;
-  else if (mult >= 4)   code = 2;
-  else if (mult >= 2)   code = 1;
-  else                  code = 0;
-  setPgaGainCode(code);
-}
-
-// ---------------------------------------------------------
-// Автоматический сон и пробуждение периферии
-// ---------------------------------------------------------
-void enterSleepMode() {
-  deviceAwake = false;
-  applyPiezoFrequency(0);       // Глушим ШИМ (частота в currentFreqHz сохраняется)
-  pgaWrite16(PGA_CMD_SDN_EN);   // Переводим PGA112 в Software Shutdown (~1-5 мкА)
-  ledsOff();                    // Гасим светодиоды
-  bleRxIdx = 0;
-  usbRxIdx = 0;
-}
-
-void wakeFromSleep() {
-  deviceAwake = true;
-  pgaWrite16(PGA_CMD_SDN_DIS);  // Выводим PGA112 из сна
-  delay(2);
-  setPgaGainCode(currentGainCode);
-  applyPiezoFrequency(currentFreqHz);
-  lastSendMs = millis();
-  lastLedMs  = millis();
-}
-
-// ---------------------------------------------------------
-// Разбор команд ("F:25000", "F:0", "G:32") с BLE и USB
-// ---------------------------------------------------------
-void processCommand(const char* cmd) {
-  if ((cmd[0] == 'F' || cmd[0] == 'f') && cmd[1] == ':') {
-    uint32_t newFreq = (uint32_t)atol(cmd + 2);
-    setPiezoFrequency(newFreq);
-    if (Serial) {
-      Serial.print("# Freq set: ");
-      Serial.print(currentFreqHz);
-      Serial.println(" Hz");
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>MMT Ultra — nRF52840</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
     }
-  } else if ((cmd[0] == 'G' || cmd[0] == 'g') && cmd[1] == ':') {
-    int newGain = atoi(cmd + 2);
-    setPgaGainMultiplier(newGain);
-    if (Serial) {
-      Serial.print("# PGA112 Gain set: x");
-      Serial.println(GAIN_TABLE[currentGainCode]);
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      padding: 12px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
     }
-  }
-}
+    .wrap { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .title-block h1 { margin: 0; font-size: 18px; letter-spacing: 0.3px; }
+    .status {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13px;
+      color: var(--muted);
+      margin-top: 4px;
+    }
+    .dot {
+      width: 10px; height: 10px; border-radius: 50%;
+      background: var(--red);
+      display: inline-block;
+    }
+    .dot.on { background: var(--green); box-shadow: 0 0 8px var(--green); }
+    button {
+      border: 1px solid var(--border);
+      background: #0f172a;
+      color: var(--text);
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: 0.15s;
+    }
+    button:active { transform: scale(0.97); }
+    button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+    button.danger { background: #991b1b; border-color: #ef4444; color: #fff; }
+    button.active { background: var(--accent); border-color: #bae6fd; color: #0f172a; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
 
-void pollBleRx() {
-  while (bleuart.available()) {
-    char c = (char)bleuart.read();
-    if (c == '\n' || c == '\r') {
-      if (bleRxIdx > 0) {
-        bleRxBuf[bleRxIdx] = '\0';
-        processCommand(bleRxBuf);
-        bleRxIdx = 0;
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .metric {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px;
+      text-align: center;
+    }
+    .metric .lbl { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+    .metric .val { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
+    .metric .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+    .chart-box {
+      position: relative;
+      width: 100%;
+      height: 240px;
+      background: #0b1120;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    canvas { width: 100%; height: 100%; display: block; }
+
+    .toolbar {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 10px;
+    }
+    .toolbar button { flex: 1 1 auto; padding: 8px 10px; font-size: 13px; }
+
+    .sec-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      margin: 0 0 10px 0;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .sec-title span { color: var(--accent); font-size: 14px; text-transform: none; }
+
+    .gain-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+    }
+    .freq-presets {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .slider-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    input[type="range"] {
+      flex: 1;
+      accent-color: var(--accent);
+      height: 28px;
+    }
+    .freq-input-row {
+      display: flex;
+      gap: 8px;
+      margin-top: 8px;
+    }
+    input[type="number"] {
+      width: 120px;
+      background: #0f172a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px;
+      font-size: 15px;
+      font-weight: 600;
+    }
+    .log {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--muted);
+      max-height: 74px;
+      overflow-y: auto;
+      background: #0b1120;
+      border-radius: 8px;
+      padding: 8px;
+      border: 1px solid var(--border);
+    }
+  </style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="card header">
+    <div class="title-block">
+      <h1>MMT Ultra — nRF52840</h1>
+      <div class="status">
+        <span class="dot" id="statusDot"></span>
+        <span id="statusText">Отключено</span>
+      </div>
+    </div>
+    <button id="btnConnect" class="primary">Подключить BLE</button>
+  </div>
+
+  <div class="card">
+    <div class="metrics">
+      <div class="metric">
+        <div class="lbl">Сигнал (ADC)</div>
+        <div class="val" id="valNow">—</div>
+        <div class="sub" id="valVolt">0.000 В</div>
+      </div>
+      <div class="metric">
+        <div class="lbl">Дельта (Тара)</div>
+        <div class="val" id="valDelta" style="color: var(--accent);">—</div>
+        <div class="sub" id="valBase">База: 0</div>
+      </div>
+      <div class="metric">
+        <div class="lbl">Пик / Мин</div>
+        <div class="val" id="valPeak" style="color: var(--green);">—</div>
+        <div class="sub" id="valMin">Мин: —</div>
+      </div>
+    </div>
+
+    <div class="chart-box">
+      <canvas id="chart"></canvas>
+    </div>
+
+    <div class="toolbar">
+      <button id="btnScale" class="active">Автомасштаб</button>
+      <button id="btnTare">Тара (0)</button>
+      <button id="btnPause">Пауза</button>
+      <button id="btnClear">Сброс</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="sec-title">Усиление PGA112 <span id="gainLabel">x8</span></div>
+    <div class="gain-grid" id="gainGrid">
+      <button data-gain="1">x1</button>
+      <button data-gain="2">x2</button>
+      <button data-gain="4">x4</button>
+      <button data-gain="8" class="active">x8</button>
+      <button data-gain="16">x16</button>
+      <button data-gain="32">x32</button>
+      <button data-gain="64">x64</button>
+      <button data-gain="128">x128</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="sec-title">Частота излучателя TX <span id="freqLabel">25 000 Гц</span></div>
+    <div class="freq-presets" id="freqPresets">
+      <button data-freq="0">ВЫКЛ (0)</button>
+      <button data-freq="4000">4 кГц</button>
+      <button data-freq="15000">15 кГц</button>
+      <button data-freq="20000">20 кГц</button>
+      <button data-freq="25000" class="active">25 кГц</button>
+      <button data-freq="35000">35 кГц</button>
+    </div>
+    <div class="slider-row">
+      <span style="font-size:12px;color:var(--muted);">1к</span>
+      <input type="range" id="freqSlider" min="1000" max="40000" step="500" value="25000">
+      <span style="font-size:12px;color:var(--muted);">40к</span>
+    </div>
+    <div class="freq-input-row">
+      <input type="number" id="freqInput" min="0" max="40000" step="100" value="25000">
+      <button id="btnSendFreq" class="primary" style="flex:1;">Применить частоту</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="sec-title">Журнал BLE</div>
+    <div class="log" id="logBox">Готов к подключению. Нажмите «Подключить BLE» и выберите MMT_nRF52840.</div>
+  </div>
+
+</div>
+
+<script>
+(() => {
+  const UART_SERVICE = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+  const UART_RX_CHAR = '6e400002-b5a3-f393-e0a9-e50e24dcca9e'; // Write to nRF52840
+  const UART_TX_CHAR = '6e400003-b5a3-f393-e0a9-e50e24dcca9e'; // Notify from nRF52840
+
+  let device = null;
+  let rxChar = null;
+  let txChar = null;
+  let rxBuffer = '';
+  let writeQueue = Promise.resolve();
+
+  const MAX_POINTS = 240;
+  let data = [];
+  let autoScale = true;
+  let paused = false;
+  let baseline = 0;
+  let lastValue = null;
+  let peakVal = null;
+  let minVal = null;
+
+  const $ = id => document.getElementById(id);
+  const statusDot = $('statusDot');
+  const statusText = $('statusText');
+  const btnConnect = $('btnConnect');
+  const logBox = $('logBox');
+
+  function addLog(msg) {
+    const t = new Date().toLocaleTimeString('ru-RU', { hour12: false });
+    logBox.textContent = `[${t}] ${msg}\n` + logBox.textContent.slice(0, 1200);
+  }
+
+  function setConnectedUI(connected, name = '') {
+    statusDot.classList.toggle('on', connected);
+    statusText.textContent = connected ? `Подключено: ${name || 'MMT_nRF52840'}` : 'Отключено';
+    btnConnect.textContent = connected ? 'Отключить' : 'Подключить BLE';
+    btnConnect.className = connected ? 'danger' : 'primary';
+  }
+
+  async function sendCmd(cmd) {
+    if (!rxChar) {
+      addLog(`Не подключено (команда ${cmd} не отправлена)`);
+      return;
+    }
+    const bytes = new TextEncoder().encode(cmd + '\n');
+    writeQueue = writeQueue.then(async () => {
+      try {
+        if (rxChar.writeValueWithoutResponse) {
+          await rxChar.writeValueWithoutResponse(bytes);
+        } else {
+          await rxChar.writeValue(bytes);
+        }
+        addLog(`Отправлено: ${cmd}`);
+      } catch (e) {
+        try {
+          await rxChar.writeValue(bytes);
+          addLog(`Отправлено: ${cmd}`);
+        } catch (err) {
+          addLog(`Ошибка отправки ${cmd}: ${err.message}`);
+        }
       }
-    } else if (bleRxIdx < sizeof(bleRxBuf) - 1) {
-      bleRxBuf[bleRxIdx++] = c;
-    }
+    });
   }
-}
 
-void pollUsbRx() {
-  while (Serial.available()) {
-    char c = (char)Serial.read();
-    if (c == '\n' || c == '\r') {
-      if (usbRxIdx > 0) {
-        usbRxBuf[usbRxIdx] = '\0';
-        processCommand(usbRxBuf);
-        usbRxIdx = 0;
+  function onNotify(event) {
+    const chunk = new TextDecoder().decode(event.target.value);
+    rxBuffer += chunk;
+    const lines = rxBuffer.split(/\r?\n/);
+    rxBuffer = lines.pop();
+
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line) continue;
+      if (line.startsWith('#')) {
+        addLog(`Плата: ${line}`);
+        continue;
       }
-    } else if (usbRxIdx < sizeof(usbRxBuf) - 1) {
-      usbRxBuf[usbRxIdx++] = c;
-    }
-  }
-}
-
-// ---------------------------------------------------------
-// Инициализация
-// ---------------------------------------------------------
-void setup() {
-  Serial.begin(115200);
-
-  pinMode(LED_RED, OUTPUT);
-  pinMode(LED_GREEN, OUTPUT);
-  pinMode(LED_BLUE, OUTPUT);
-  ledsOff();
-
-  pinMode(PGA_CS_PIN, OUTPUT);
-  pinMode(PGA_SCK_PIN, OUTPUT);
-  pinMode(PGA_DIO_PIN, OUTPUT);
-  digitalWrite(PGA_CS_PIN, HIGH);
-  digitalWrite(PGA_SCK_PIN, LOW);
-  digitalWrite(PGA_DIO_PIN, LOW);
-
-  analogReadResolution(12);
-  analogReference(AR_VDD4);
-
-  initPiezoPWM();
-
-  // Отключаем штатное мигание BLE-диода ради экономии батареи
-  Bluefruit.autoConnLed(false);
-  Bluefruit.begin();
-  Bluefruit.setName("MMT_nRF52840");
-  bleuart.begin();
-
-  // Экономичный режим рекламы: 200 мс первые 30 сек, далее раз в 500 мс
-  Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
-  Bluefruit.Advertising.addTxPower();
-  Bluefruit.Advertising.addService(bleuart);
-  Bluefruit.Advertising.addName();
-  Bluefruit.Advertising.restartOnDisconnect(true);
-  Bluefruit.Advertising.setInterval(320, 800);
-  Bluefruit.Advertising.setFastTimeout(30);
-  Bluefruit.Advertising.start(0);
-
-  // Сразу уходим в сон до первого подключения BLE или Serial Monitor
-  delay(20);
-  enterSleepMode();
-}
-
-// ---------------------------------------------------------
-// Основной цикл
-// ---------------------------------------------------------
-void loop() {
-  bool shouldBeAwake = Bluefruit.connected() || (bool)Serial;
-
-  if (shouldBeAwake && !deviceAwake) {
-    wakeFromSleep();
-  } else if (!shouldBeAwake && deviceAwake) {
-    enterSleepMode();
-  }
-
-  // В режиме сна отдаём управление планировщику FreeRTOS (энергосбережение)
-  if (!deviceAwake) {
-    delay(250);
-    return;
-  }
-
-  unsigned long now = millis();
-
-  if (Serial) {
-    pollUsbRx();
-  }
-  if (Bluefruit.connected()) {
-    pollBleRx();
-  }
-
-  // Индикация при работе: зелёный = BLE, синий = USB Serial Monitor
-  if (now - lastLedMs >= 500) {
-    lastLedMs = now;
-    ledState = !ledState;
-    if (Bluefruit.connected()) {
-      digitalWrite(LED_BLUE, HIGH);
-      digitalWrite(LED_GREEN, ledState ? LOW : HIGH);
-    } else {
-      digitalWrite(LED_GREEN, HIGH);
-      digitalWrite(LED_BLUE, ledState ? LOW : HIGH);
+      const val = parseInt(line, 10);
+      if (!Number.isNaN(val) && val >= 0 && val <= 4095) {
+        lastValue = val;
+        if (!paused) {
+          data.push(val);
+          if (data.length > MAX_POINTS) data.shift();
+          if (peakVal === null || val > peakVal) peakVal = val;
+          if (minVal === null || val < minVal) minVal = val;
+        }
+        updateMetrics(val);
+      }
     }
   }
 
-  // Усреднение ровно за 20 мс (1 полный период 50 Гц) — без сетевой пилы
-  if (now - lastSendMs >= 30) {
-    lastSendMs = now;
+  function updateMetrics(val) {
+    $('valNow').textContent = val;
+    $('valVolt').textContent = ((val / 4095) * 3.3).toFixed(3) + ' В';
+    const delta = val - baseline;
+    $('valDelta').textContent = (delta >= 0 ? '+' : '') + delta;
+    $('valBase').textContent = 'База: ' + baseline;
+    $('valPeak').textContent = peakVal !== null ? peakVal : '—';
+    $('valMin').textContent = 'Мин: ' + (minVal !== null ? minVal : '—');
+  }
 
-    uint32_t sum = 0;
-    uint32_t count = 0;
-    uint32_t tStart = micros();
-    while ((micros() - tStart) < 20000UL) {
-      sum += analogRead(SENSOR_PIN);
-      count++;
-      delayMicroseconds(200);
+  async function connectBLE() {
+    if (!navigator.bluetooth) {
+      addLog('Браузер не поддерживает Web Bluetooth. Используйте Bluefy (iOS) или Chrome.');
+      return;
     }
-    uint16_t avg = (count > 0) ? (uint16_t)(sum / count) : 0;
+    try {
+      addLog('Поиск MMT_nRF52840...');
+      device = await navigator.bluetooth.requestDevice({
+        filters: [
+          { namePrefix: 'MMT' },
+          { services: [UART_SERVICE] }
+        ],
+        optionalServices: [UART_SERVICE]
+      });
 
-    if (Bluefruit.connected() && bleuart.notifyEnabled()) {
-      bleuart.println(avg);
-    }
-    if (Serial) {
-      Serial.println(avg);
+      device.addEventListener('gattserverdisconnected', () => {
+        rxChar = null;
+        txChar = null;
+        setConnectedUI(false);
+        addLog('Устройство отключено (перешло в сон).');
+      });
+
+      const server = await device.gatt.connect();
+      const service = await server.getPrimaryService(UART_SERVICE);
+      rxChar = await service.getCharacteristic(UART_RX_CHAR);
+      txChar = await service.getCharacteristic(UART_TX_CHAR);
+
+      await txChar.startNotifications();
+      txChar.addEventListener('characteristicvaluechanged', onNotify);
+
+      setConnectedUI(true, device.name);
+      addLog('Подключено! Поток данных запущен.');
+    } catch (err) {
+      addLog('Отмена / ошибка BLE: ' + err.message);
     }
   }
-}
+
+  function disconnectBLE() {
+    if (device && device.gatt.connected) {
+      device.gatt.disconnect();
+    }
+  }
+
+  btnConnect.addEventListener('click', () => {
+    if (device && device.gatt.connected) disconnectBLE();
+    else connectBLE();
+  });
+
+  // Gain buttons
+  $('gainGrid').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-gain]');
+    if (!btn) return;
+    const g = btn.dataset.gain;
+    $('gainGrid').querySelectorAll('button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    $('gainLabel').textContent = 'x' + g;
+    sendCmd('G:' + g);
+  });
+
+  // Frequency controls
+  function applyFreqUI(freq, send = true) {
+    freq = Math.max(0, Math.min(40000, parseInt(freq, 10) || 0));
+    $('freqLabel').textContent = freq === 0 ? 'ВЫКЛ (0 Гц)' : freq.toLocaleString('ru-RU') + ' Гц';
+    $('freqInput').value = freq;
+    if (freq >= 1000) $('freqSlider').value = freq;
+    $('freqPresets').querySelectorAll('button').forEach(b => {
+      b.classList.toggle('active', parseInt(b.dataset.freq, 10) === freq);
+    });
+    if (send) sendCmd('F:' + freq);
+  }
+
+  $('freqPresets').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-freq]');
+    if (!btn) return;
+    applyFreqUI(btn.dataset.freq, true);
+  });
+
+  $('freqSlider').addEventListener('input', e => {
+    applyFreqUI(e.target.value, false);
+  });
+  $('freqSlider').addEventListener('change', e => {
+    applyFreqUI(e.target.value, true);
+  });
+  $('btnSendFreq').addEventListener('click', () => {
+    applyFreqUI($('freqInput').value, true);
+  });
+
+  // Toolbar controls
+  $('btnScale').addEventListener('click', () => {
+    autoScale = !autoScale;
+    $('btnScale').textContent = autoScale ? 'Автомасштаб' : 'Шкала 0–4095';
+    $('btnScale').classList.toggle('active', autoScale);
+  });
+
+  $('btnTare').addEventListener('click', () => {
+    if (lastValue !== null) {
+      baseline = lastValue;
+      updateMetrics(lastValue);
+      addLog(`Установлена тара (база): ${baseline}`);
+    }
+  });
+
+  $('btnPause').addEventListener('click', () => {
+    paused = !paused;
+    $('btnPause').textContent = paused ? 'Продолжить' : 'Пауза';
+    $('btnPause').classList.toggle('active', paused);
+  });
+
+  $('btnClear').addEventListener('click', () => {
+    data = [];
+    peakVal = null;
+    minVal = null;
+    baseline = 0;
+    $('valPeak').textContent = '—';
+    $('valMin').textContent = 'Мин: —';
+    $('valBase').textContent = 'База: 0';
+  });
+
+  // Canvas chart rendering
+  const canvas = $('chart');
+  const ctx = canvas.getContext('2d');
+
+  function resizeCanvas() {
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+    canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', resizeCanvas);
+  resizeCanvas();
+
+  function draw() {
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    ctx.clearRect(0, 0, w, h);
+
+    let yMin = 0, yMax = 4095;
+    if (autoScale && data.length > 0) {
+      let lo = Math.min(...data);
+      let hi = Math.max(...data);
+      const pad = Math.max(15, (hi - lo) * 0.15);
+      yMin = Math.max(0, Math.floor(lo - pad));
+      yMax = Math.min(4095, Math.ceil(hi + pad));
+      if (yMax - yMin < 20) yMax = Math.min(4095, yMin + 20);
+    }
+
+    // Grid lines
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.18)';
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '11px sans-serif';
+    ctx.lineWidth = 1;
+
+    for (let i = 0; i <= 4; i++) {
+      const y = 14 + (h - 28) * (i / 4);
+      const val = Math.round(yMax - (yMax - yMin) * (i / 4));
+      ctx.beginPath();
+      ctx.moveTo(42, y);
+      ctx.lineTo(w - 8, y);
+      ctx.stroke();
+      ctx.fillText(String(val), 6, y + 4);
+    }
+
+    // Baseline line if tare set
+    if (baseline > 0 && baseline >= yMin && baseline <= yMax) {
+      const by = 14 + (h - 28) * (1 - (baseline - yMin) / (yMax - yMin));
+      ctx.save();
+      ctx.strokeStyle = 'rgba(245, 158, 11, 0.6)';
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(42, by);
+      ctx.lineTo(w - 8, by);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Signal curve
+    if (data.length > 1) {
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      const plotW = w - 50;
+      const plotH = h - 28;
+      for (let i = 0; i < data.length; i++) {
+        const x = 42 + (i / (MAX_POINTS - 1)) * plotW;
+        const norm = (data[i] - yMin) / (yMax - yMin);
+        const y = 14 + plotH * (1 - Math.max(0, Math.min(1, norm)));
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+
+    requestAnimationFrame(draw);
+  }
+  requestAnimationFrame(draw);
+})();
+</script>
+</body>
+</html>
