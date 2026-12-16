@@ -92,6 +92,7 @@
     button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
     button.danger { background: #991b1b; border-color: #ef4444; color: #fff; }
     button.active { background: var(--accent); border-color: #bae6fd; color: #0f172a; }
+    button.locked { background: var(--amber); border-color: #fde68a; color: #0f172a; }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
 
     .metrics {
@@ -120,6 +121,9 @@
       border-radius: 10px;
       overflow: hidden;
     }
+    .chart-box.is-locked {
+      border-color: rgba(245, 158, 11, 0.7);
+    }
     canvas { width: 100%; height: 100%; display: block; }
 
     .toolbar {
@@ -130,6 +134,20 @@
     }
     .toolbar button { padding: 9px 10px; font-size: 13px; }
     .toolbar .span2 { grid-column: span 2; }
+
+    .lock-adjust {
+      display: none;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .lock-adjust.show { display: grid; }
+    .lock-adjust button {
+      padding: 8px 10px;
+      font-size: 13px;
+      border-color: rgba(245, 158, 11, 0.45);
+      color: #fde68a;
+    }
 
     .sec-title {
       font-size: 13px;
@@ -229,16 +247,23 @@
       </div>
     </div>
 
-    <div class="chart-box">
+    <div class="chart-box" id="chartBox">
       <canvas id="chart"></canvas>
     </div>
 
     <div class="toolbar">
       <button id="btnScale" class="active">Автомасштаб</button>
+      <button id="btnLock">🔒 Фикс. шкалы</button>
       <button id="btnSpeed">Скорость: Средне (2с)</button>
       <button id="btnTare">Тара (0)</button>
       <button id="btnPause">Пауза</button>
-      <button id="btnClear" class="span2">Сброс</button>
+      <button id="btnClear">Сброс</button>
+    </div>
+
+    <div class="lock-adjust" id="lockAdjust">
+      <button id="btnZoomIn">− У́же</button>
+      <button id="btnCenter">◎ Центр</button>
+      <button id="btnZoomOut">+ Шире</button>
     </div>
   </div>
 
@@ -305,7 +330,13 @@
   let maxPoints = SPEED_MODES[0].points;
 
   let data = [];
-  let autoScale = true;
+  // scaleMode: 'auto' | 'locked' | 'full'
+  let scaleMode = 'auto';
+  let lockedMin = 0;
+  let lockedMax = 4095;
+  let currentYMin = 0;
+  let currentYMax = 4095;
+
   let paused = false;
   let baseline = 0;
   let lastValue = null;
@@ -318,6 +349,10 @@
   const batPill = $('batPill');
   const btnConnect = $('btnConnect');
   const logBox = $('logBox');
+  const chartBox = $('chartBox');
+  const btnScale = $('btnScale');
+  const btnLock = $('btnLock');
+  const lockAdjust = $('lockAdjust');
 
   function addLog(msg) {
     const t = new Date().toLocaleTimeString('ru-RU', { hour12: false });
@@ -341,6 +376,80 @@
     btnConnect.textContent = connected ? 'Отключить' : 'Подключить BLE';
     btnConnect.className = connected ? 'danger' : 'primary';
     if (!connected) resetBatteryUI();
+  }
+
+  function computeAutoBounds(minSpan = 20) {
+    if (data.length === 0) return { yMin: 0, yMax: 4095 };
+    let lo = Math.min(...data);
+    let hi = Math.max(...data);
+    const pad = Math.max(15, (hi - lo) * 0.18);
+    let yMin = Math.max(0, Math.floor(lo - pad));
+    let yMax = Math.min(4095, Math.ceil(hi + pad));
+    if (yMax - yMin < minSpan) {
+      const mid = Math.round((yMin + yMax) / 2);
+      const half = Math.ceil(minSpan / 2);
+      yMin = Math.max(0, mid - half);
+      yMax = Math.min(4095, yMin + minSpan);
+      if (yMax === 4095) yMin = Math.max(0, 4095 - minSpan);
+    }
+    return { yMin, yMax };
+  }
+
+  function updateScaleUI() {
+    if (scaleMode === 'auto') {
+      btnScale.textContent = 'Автомасштаб';
+      btnScale.className = 'active';
+      btnLock.textContent = '🔒 Фикс. шкалы';
+      btnLock.className = '';
+      lockAdjust.classList.remove('show');
+      chartBox.classList.remove('is-locked');
+    } else if (scaleMode === 'full') {
+      btnScale.textContent = 'Шкала 0–4095';
+      btnScale.className = '';
+      btnLock.textContent = '🔒 Фикс. шкалы';
+      btnLock.className = '';
+      lockAdjust.classList.remove('show');
+      chartBox.classList.remove('is-locked');
+    } else {
+      btnScale.textContent = 'Шкала 0–4095';
+      btnScale.className = '';
+      btnLock.textContent = `🔒 ${lockedMin}–${lockedMax}`;
+      btnLock.className = 'locked';
+      lockAdjust.classList.add('show');
+      chartBox.classList.add('is-locked');
+    }
+  }
+
+  function zoomLocked(factor) {
+    if (scaleMode !== 'locked') return;
+    const center = (lockedMin + lockedMax) / 2;
+    let half = ((lockedMax - lockedMin) / 2) * factor;
+    half = Math.max(15, Math.min(2048, half));
+    let nMin = Math.max(0, Math.round(center - half));
+    let nMax = Math.min(4095, Math.round(center + half));
+    if (nMax - nMin < 30) {
+      nMax = Math.min(4095, nMin + 30);
+      if (nMax === 4095) nMin = 4065;
+    }
+    lockedMin = nMin;
+    lockedMax = nMax;
+    updateScaleUI();
+  }
+
+  function centerLocked() {
+    if (scaleMode !== 'locked' || lastValue === null) return;
+    const span = Math.max(30, lockedMax - lockedMin);
+    const half = Math.round(span / 2);
+    let nMin = Math.max(0, lastValue - half);
+    let nMax = nMin + span;
+    if (nMax > 4095) {
+      nMax = 4095;
+      nMin = Math.max(0, 4095 - span);
+    }
+    lockedMin = nMin;
+    lockedMax = nMax;
+    updateScaleUI();
+    addLog(`Центр шкалы сдвинут к ${lastValue} (${lockedMin}–${lockedMax})`);
   }
 
   async function sendCmd(cmd) {
@@ -499,12 +608,39 @@
     applyFreqUI($('freqInput').value, true);
   });
 
-  // Toolbar controls
-  $('btnScale').addEventListener('click', () => {
-    autoScale = !autoScale;
-    $('btnScale').textContent = autoScale ? 'Автомасштаб' : 'Шкала 0–4095';
-    $('btnScale').classList.toggle('active', autoScale);
+  // Scale & lock controls
+  btnScale.addEventListener('click', () => {
+    scaleMode = (scaleMode === 'auto') ? 'full' : 'auto';
+    updateScaleUI();
   });
+
+  btnLock.addEventListener('click', () => {
+    if (scaleMode === 'locked') {
+      scaleMode = 'auto';
+      updateScaleUI();
+      addLog('Фиксация шкалы снята (Автомасштаб)');
+      return;
+    }
+    if (data.length === 0) {
+      addLog('Нет данных для фиксации шкалы');
+      return;
+    }
+    if (scaleMode === 'auto') {
+      lockedMin = currentYMin;
+      lockedMax = currentYMax;
+    } else {
+      const b = computeAutoBounds(60);
+      lockedMin = b.yMin;
+      lockedMax = b.yMax;
+    }
+    scaleMode = 'locked';
+    updateScaleUI();
+    addLog(`Шкала зафиксирована: ${lockedMin}–${lockedMax}`);
+  });
+
+  $('btnZoomIn').addEventListener('click', () => zoomLocked(0.7));
+  $('btnZoomOut').addEventListener('click', () => zoomLocked(1.45));
+  $('btnCenter').addEventListener('click', centerLocked);
 
   $('btnSpeed').addEventListener('click', () => {
     speedIdx = (speedIdx + 1) % SPEED_MODES.length;
@@ -558,14 +694,16 @@
     ctx.clearRect(0, 0, w, h);
 
     let yMin = 0, yMax = 4095;
-    if (autoScale && data.length > 0) {
-      let lo = Math.min(...data);
-      let hi = Math.max(...data);
-      const pad = Math.max(15, (hi - lo) * 0.15);
-      yMin = Math.max(0, Math.floor(lo - pad));
-      yMax = Math.min(4095, Math.ceil(hi + pad));
-      if (yMax - yMin < 20) yMax = Math.min(4095, yMin + 20);
+    if (scaleMode === 'auto') {
+      const b = computeAutoBounds(20);
+      yMin = b.yMin;
+      yMax = b.yMax;
+    } else if (scaleMode === 'locked') {
+      yMin = lockedMin;
+      yMax = lockedMax;
     }
+    currentYMin = yMin;
+    currentYMax = yMax;
 
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.18)';
     ctx.fillStyle = '#94a3b8';
@@ -610,8 +748,18 @@
       ctx.stroke();
     }
 
+    if (scaleMode === 'locked') {
+      ctx.save();
+      ctx.fillStyle = 'rgba(245, 158, 11, 0.9)';
+      ctx.font = 'bold 11px sans-serif';
+      ctx.textAlign = 'right';
+      ctx.fillText('🔒 ФИКС', w - 10, 16);
+      ctx.restore();
+    }
+
     requestAnimationFrame(draw);
   }
+  updateScaleUI();
   requestAnimationFrame(draw);
 })();
 </script>
