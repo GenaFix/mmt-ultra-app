@@ -1,1 +1,321 @@
+#include <Arduino.h>
+#include <bluefruit.h>
 
+// === Пины Super nRF52840 (Seeed XIAO nRF52840) ===
+#define SENSOR_PIN     A0   // Площадка 002 (P0.02): катод PMEG4020ER + 47 кОм / 47 нФ
+#define PIEZO_TX_PIN   D6   // Площадка 111 (P1.11): ШИМ 25 кГц -> 100–220 Ом -> TX пьезодиск
+#define PGA_CS_PIN     D7   // Площадка 112 (P1.12): PGA112 нога 9 (CS)
+#define PGA_SCK_PIN    D8   // Площадка 113 (P1.13): PGA112 нога 7 (SCLK)
+#define PGA_DIO_PIN    D10  // Площадка 115 (P1.15): PGA112 нога 8 (DIO)
+
+// Команды сна PGA112 по даташиту TI SBOS424
+#define PGA_CMD_SDN_EN   0xE1F1
+#define PGA_CMD_SDN_DIS  0xE100
+
+// Рабочие параметры по умолчанию
+static uint32_t currentFreqHz   = 25000;
+static uint8_t  currentGainCode = 3; // 0:x1, 1:x2, 2:x4, 3:x8, 4:x16, 5:x32, 6:x64, 7:x128
+static const uint8_t GAIN_TABLE[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+
+// Буфер в RAM для EasyDMA аппаратного ШИМ
+static uint16_t pwmSeq[1];
+
+BLEUart bleuart;
+bool deviceAwake = false;
+unsigned long lastSendMs = 0;
+unsigned long lastLedMs  = 0;
+bool ledState = false;
+
+char bleRxBuf[32];
+uint8_t bleRxIdx = 0;
+
+char usbRxBuf[32];
+uint8_t usbRxIdx = 0;
+
+// ---------------------------------------------------------
+// Управление светодиодами (активный LOW -> HIGH выключает)
+// ---------------------------------------------------------
+void ledsOff() {
+  digitalWrite(LED_RED, HIGH);
+  digitalWrite(LED_GREEN, HIGH);
+  digitalWrite(LED_BLUE, HIGH);
+}
+
+// ---------------------------------------------------------
+// Аппаратный генератор ШИМ на NRF_PWM1 (0 = стоп, 1..40 кГц)
+// ---------------------------------------------------------
+void applyPiezoFrequency(uint32_t freqHz) {
+  NRF_PWM1->TASKS_STOP = 1;
+  delayMicroseconds(200);
+
+  if (freqHz == 0) {
+    NRF_PWM1->ENABLE = (PWM_ENABLE_ENABLE_Disabled << PWM_ENABLE_ENABLE_Pos);
+    pinMode(PIEZO_TX_PIN, OUTPUT);
+    digitalWrite(PIEZO_TX_PIN, LOW);
+    return;
+  }
+
+  if (freqHz < 1000)  freqHz = 1000;
+  if (freqHz > 40000) freqHz = 40000;
+
+  uint32_t countertop = 16000000UL / freqHz;
+  if (countertop > 32767) countertop = 32767;
+  pwmSeq[0] = (uint16_t)(countertop / 2) | 0x8000; // Скважность 50%
+
+  NRF_PWM1->PSEL.OUT[0] = g_ADigitalPinMap[PIEZO_TX_PIN];
+  NRF_PWM1->ENABLE      = (PWM_ENABLE_ENABLE_Enabled << PWM_ENABLE_ENABLE_Pos);
+  NRF_PWM1->COUNTERTOP  = countertop;
+  NRF_PWM1->SEQ[0].PTR  = (uint32_t)pwmSeq;
+  NRF_PWM1->SEQ[0].CNT  = 1;
+  NRF_PWM1->TASKS_SEQSTART[0] = 1;
+}
+
+void setPiezoFrequency(uint32_t freqHz) {
+  if (freqHz > 0) {
+    if (freqHz < 1000)  freqHz = 1000;
+    if (freqHz > 40000) freqHz = 40000;
+  }
+  currentFreqHz = freqHz;
+  if (deviceAwake) {
+    applyPiezoFrequency(currentFreqHz);
+  }
+}
+
+void initPiezoPWM() {
+  pinMode(PIEZO_TX_PIN, OUTPUT);
+  digitalWrite(PIEZO_TX_PIN, LOW);
+
+  NRF_PWM1->PSEL.OUT[0] = g_ADigitalPinMap[PIEZO_TX_PIN];
+  NRF_PWM1->SHORTS      = 0;
+  NRF_PWM1->MODE        = (PWM_MODE_UPDOWN_Up << PWM_MODE_UPDOWN_Pos);
+  NRF_PWM1->PRESCALER   = (PWM_PRESCALER_PRESCALER_DIV_1 << PWM_PRESCALER_PRESCALER_Pos);
+  NRF_PWM1->LOOP        = (PWM_LOOP_CNT_Disabled << PWM_LOOP_CNT_Pos);
+  NRF_PWM1->DECODER     = (PWM_DECODER_LOAD_Common << PWM_DECODER_LOAD_Pos) |
+                          (PWM_DECODER_MODE_RefreshCount << PWM_DECODER_MODE_Pos);
+  NRF_PWM1->SEQ[0].REFRESH  = 0;
+  NRF_PWM1->SEQ[0].ENDDELAY = 0;
+}
+
+// ---------------------------------------------------------
+// Управление PGA112 по 3-проводному SPI (Mode 0, 16 бит)
+// ---------------------------------------------------------
+void pgaWrite16(uint16_t word) {
+  digitalWrite(PGA_CS_PIN, LOW);
+  delayMicroseconds(1);
+
+  for (int8_t bit = 15; bit >= 0; bit--) {
+    digitalWrite(PGA_DIO_PIN, (word & (1U << bit)) ? HIGH : LOW);
+    delayMicroseconds(1);
+    digitalWrite(PGA_SCK_PIN, HIGH);
+    delayMicroseconds(1);
+    digitalWrite(PGA_SCK_PIN, LOW);
+  }
+
+  delayMicroseconds(1);
+  digitalWrite(PGA_CS_PIN, HIGH);
+  digitalWrite(PGA_DIO_PIN, LOW);
+}
+
+void setPgaGainCode(uint8_t gainCode) {
+  if (gainCode > 7) gainCode = 7;
+  currentGainCode = gainCode;
+  if (deviceAwake) {
+    // 0x2A = Write, старшие 4 бита = Gain, младшие 4 бита = канал CH1 (0x01)
+    uint16_t cmd = 0x2A00 | ((uint16_t)gainCode << 4) | 0x01;
+    pgaWrite16(cmd);
+  }
+}
+
+void setPgaGainMultiplier(int mult) {
+  uint8_t code = 0;
+  if      (mult >= 128) code = 7;
+  else if (mult >= 64)  code = 6;
+  else if (mult >= 32)  code = 5;
+  else if (mult >= 16)  code = 4;
+  else if (mult >= 8)   code = 3;
+  else if (mult >= 4)   code = 2;
+  else if (mult >= 2)   code = 1;
+  else                  code = 0;
+  setPgaGainCode(code);
+}
+
+// ---------------------------------------------------------
+// Автоматический сон и пробуждение периферии
+// ---------------------------------------------------------
+void enterSleepMode() {
+  deviceAwake = false;
+  applyPiezoFrequency(0);       // Глушим ШИМ (частота в currentFreqHz сохраняется)
+  pgaWrite16(PGA_CMD_SDN_EN);   // Переводим PGA112 в Software Shutdown (~1-5 мкА)
+  ledsOff();                    // Гасим светодиоды
+  bleRxIdx = 0;
+  usbRxIdx = 0;
+}
+
+void wakeFromSleep() {
+  deviceAwake = true;
+  pgaWrite16(PGA_CMD_SDN_DIS);  // Выводим PGA112 из сна
+  delay(2);
+  setPgaGainCode(currentGainCode);
+  applyPiezoFrequency(currentFreqHz);
+  lastSendMs = millis();
+  lastLedMs  = millis();
+}
+
+// ---------------------------------------------------------
+// Разбор команд ("F:25000", "F:0", "G:32") с BLE и USB
+// ---------------------------------------------------------
+void processCommand(const char* cmd) {
+  if ((cmd[0] == 'F' || cmd[0] == 'f') && cmd[1] == ':') {
+    uint32_t newFreq = (uint32_t)atol(cmd + 2);
+    setPiezoFrequency(newFreq);
+    if (Serial) {
+      Serial.print("# Freq set: ");
+      Serial.print(currentFreqHz);
+      Serial.println(" Hz");
+    }
+  } else if ((cmd[0] == 'G' || cmd[0] == 'g') && cmd[1] == ':') {
+    int newGain = atoi(cmd + 2);
+    setPgaGainMultiplier(newGain);
+    if (Serial) {
+      Serial.print("# PGA112 Gain set: x");
+      Serial.println(GAIN_TABLE[currentGainCode]);
+    }
+  }
+}
+
+void pollBleRx() {
+  while (bleuart.available()) {
+    char c = (char)bleuart.read();
+    if (c == '\n' || c == '\r') {
+      if (bleRxIdx > 0) {
+        bleRxBuf[bleRxIdx] = '\0';
+        processCommand(bleRxBuf);
+        bleRxIdx = 0;
+      }
+    } else if (bleRxIdx < sizeof(bleRxBuf) - 1) {
+      bleRxBuf[bleRxIdx++] = c;
+    }
+  }
+}
+
+void pollUsbRx() {
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (usbRxIdx > 0) {
+        usbRxBuf[usbRxIdx] = '\0';
+        processCommand(usbRxBuf);
+        usbRxIdx = 0;
+      }
+    } else if (usbRxIdx < sizeof(usbRxBuf) - 1) {
+      usbRxBuf[usbRxIdx++] = c;
+    }
+  }
+}
+
+// ---------------------------------------------------------
+// Инициализация
+// ---------------------------------------------------------
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(LED_RED, OUTPUT);
+  pinMode(LED_GREEN, OUTPUT);
+  pinMode(LED_BLUE, OUTPUT);
+  ledsOff();
+
+  pinMode(PGA_CS_PIN, OUTPUT);
+  pinMode(PGA_SCK_PIN, OUTPUT);
+  pinMode(PGA_DIO_PIN, OUTPUT);
+  digitalWrite(PGA_CS_PIN, HIGH);
+  digitalWrite(PGA_SCK_PIN, LOW);
+  digitalWrite(PGA_DIO_PIN, LOW);
+
+  analogReadResolution(12);
+  analogReference(AR_VDD4);
+
+  initPiezoPWM();
+
+  // Отключаем штатное мигание BLE-диода ради экономии батареи
+  Bluefruit.autoConnLed(false);
+  Bluefruit.begin();
+  Bluefruit.setName("MMT_nRF52840");
+  bleuart.begin();
+
+  // Экономичный режим рекламы: 200 мс первые 30 сек, далее раз в 500 мс
+  Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
+  Bluefruit.Advertising.addTxPower();
+  Bluefruit.Advertising.addService(bleuart);
+  Bluefruit.Advertising.addName();
+  Bluefruit.Advertising.restartOnDisconnect(true);
+  Bluefruit.Advertising.setInterval(320, 800);
+  Bluefruit.Advertising.setFastTimeout(30);
+  Bluefruit.Advertising.start(0);
+
+  // Сразу уходим в сон до первого подключения BLE или Serial Monitor
+  delay(20);
+  enterSleepMode();
+}
+
+// ---------------------------------------------------------
+// Основной цикл
+// ---------------------------------------------------------
+void loop() {
+  bool shouldBeAwake = Bluefruit.connected() || (bool)Serial;
+
+  if (shouldBeAwake && !deviceAwake) {
+    wakeFromSleep();
+  } else if (!shouldBeAwake && deviceAwake) {
+    enterSleepMode();
+  }
+
+  // В режиме сна отдаём управление планировщику FreeRTOS (энергосбережение)
+  if (!deviceAwake) {
+    delay(250);
+    return;
+  }
+
+  unsigned long now = millis();
+
+  if (Serial) {
+    pollUsbRx();
+  }
+  if (Bluefruit.connected()) {
+    pollBleRx();
+  }
+
+  // Индикация при работе: зелёный = BLE, синий = USB Serial Monitor
+  if (now - lastLedMs >= 500) {
+    lastLedMs = now;
+    ledState = !ledState;
+    if (Bluefruit.connected()) {
+      digitalWrite(LED_BLUE, HIGH);
+      digitalWrite(LED_GREEN, ledState ? LOW : HIGH);
+    } else {
+      digitalWrite(LED_GREEN, HIGH);
+      digitalWrite(LED_BLUE, ledState ? LOW : HIGH);
+    }
+  }
+
+  // Усреднение ровно за 20 мс (1 полный период 50 Гц) — без сетевой пилы
+  if (now - lastSendMs >= 30) {
+    lastSendMs = now;
+
+    uint32_t sum = 0;
+    uint32_t count = 0;
+    uint32_t tStart = micros();
+    while ((micros() - tStart) < 20000UL) {
+      sum += analogRead(SENSOR_PIN);
+      count++;
+      delayMicroseconds(200);
+    }
+    uint16_t avg = (count > 0) ? (uint16_t)(sum / count) : 0;
+
+    if (Bluefruit.connected() && bleuart.notifyEnabled()) {
+      bleuart.println(avg);
+    }
+    if (Serial) {
+      Serial.println(avg);
+    }
+  }
+}
