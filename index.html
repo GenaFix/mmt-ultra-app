@@ -82,7 +82,7 @@
       background: #0f172a;
       color: var(--text);
       border-radius: 10px;
-      padding: 10px 14px;
+      padding: 10px 12px;
       font-size: 14px;
       font-weight: 600;
       cursor: pointer;
@@ -133,7 +133,6 @@
       margin-top: 10px;
     }
     .toolbar button { padding: 9px 10px; font-size: 13px; }
-    .toolbar .span2 { grid-column: span 2; }
 
     .lock-adjust {
       display: none;
@@ -167,12 +166,21 @@
       grid-template-columns: repeat(4, 1fr);
       gap: 8px;
     }
-    .freq-presets {
+    .grid-3 {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
       gap: 8px;
       margin-bottom: 12px;
     }
+    .grid-3 button { font-size: 13px; padding: 9px 6px; }
+    .sub-hint {
+      font-size: 12px;
+      color: var(--muted);
+      margin: 0 0 6px 0;
+      display: flex;
+      justify-content: space-between;
+    }
+    .sub-hint strong { color: var(--text); }
     .slider-row {
       display: flex;
       align-items: center;
@@ -282,8 +290,46 @@
   </div>
 
   <div class="card">
+    <div class="sec-title">Форма сигнала TX <span id="waveLabel">Меандр</span></div>
+    <div class="grid-3" id="waveGrid">
+      <button data-wave="0" class="active">Меандр</button>
+      <button data-wave="1">Импульсы</button>
+      <button data-wave="2">Синус</button>
+      <button data-wave="3">Пила</button>
+      <button data-wave="4">Трапеция</button>
+      <button data-wave="5">Пачки</button>
+    </div>
+    <div class="sub-hint">
+      <span id="symHint">Асимметрия / скважность волны</span>
+      <strong id="symLabel">50%</strong>
+    </div>
+    <div class="slider-row">
+      <span style="font-size:12px;color:var(--muted);">10%</span>
+      <input type="range" id="symSlider" min="10" max="90" step="5" value="50">
+      <span style="font-size:12px;color:var(--muted);">90%</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="sec-title">Гистерезис сигнала (мёртвая зона) <span id="hystLabel">Выкл (0)</span></div>
+    <div class="grid-3" id="hystPresets">
+      <button data-hyst="0" class="active">Выкл (0)</button>
+      <button data-hyst="2">±2</button>
+      <button data-hyst="5">±5</button>
+      <button data-hyst="10">±10</button>
+      <button data-hyst="20">±20</button>
+      <button data-hyst="40">±40</button>
+    </div>
+    <div class="slider-row">
+      <span style="font-size:12px;color:var(--muted);">0</span>
+      <input type="range" id="hystSlider" min="0" max="50" step="1" value="0">
+      <span style="font-size:12px;color:var(--muted);">50</span>
+    </div>
+  </div>
+
+  <div class="card">
     <div class="sec-title">Частота излучателя TX <span id="freqLabel">25 000 Гц</span></div>
-    <div class="freq-presets" id="freqPresets">
+    <div class="grid-3" id="freqPresets">
       <button data-freq="0">ВЫКЛ (0)</button>
       <button data-freq="4000">4 кГц</button>
       <button data-freq="15000">15 кГц</button>
@@ -315,6 +361,16 @@
   const UART_RX_CHAR = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
   const UART_TX_CHAR = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
 
+  const WAVE_NAMES = ['Меандр', 'Импульсы', 'Синус', 'Пила', 'Трапеция', 'Пачки'];
+  const WAVE_SYM_HINTS = [
+    'Скважность меандра (50% = классика)',
+    'Ширина узкого импульса',
+    'Асимметрия синуса (50% = чистый)',
+    'Наклон пилы (10% = треугольник, 90% = острая)',
+    'Ширина фронтов трапеции',
+    'Заполнение пачки (импульсы / пауза)'
+  ];
+
   let device = null;
   let rxChar = null;
   let txChar = null;
@@ -329,9 +385,16 @@
   let speedIdx = 0;
   let maxPoints = SPEED_MODES[0].points;
 
+  let currentGain = 8;
+  let currentWave = 0;
+  let currentSym  = 50;
+  let currentFreq = 25000;
+
+  let hystThreshold = 0;
+  let hystFiltered = null;
+
   let data = [];
-  // scaleMode: 'auto' | 'locked' | 'full'
-  let scaleMode = 'auto';
+  let scaleMode = 'auto'; // 'auto' | 'locked' | 'full'
   let lockedMin = 0;
   let lockedMax = 4095;
   let currentYMin = 0;
@@ -356,7 +419,7 @@
 
   function addLog(msg) {
     const t = new Date().toLocaleTimeString('ru-RU', { hour12: false });
-    logBox.textContent = `[${t}] ${msg}\n` + logBox.textContent.slice(0, 1200);
+    logBox.textContent = `[${t}] ${msg}\n` + logBox.textContent.slice(0, 1400);
   }
 
   function updateBattery(volts, pct) {
@@ -376,6 +439,18 @@
     btnConnect.textContent = connected ? 'Отключить' : 'Подключить BLE';
     btnConnect.className = connected ? 'danger' : 'primary';
     if (!connected) resetBatteryUI();
+  }
+
+  function applyHysteresis(rawVal) {
+    if (hystThreshold <= 0 || hystFiltered === null) {
+      hystFiltered = rawVal;
+      return rawVal;
+    }
+    const diff = rawVal - hystFiltered;
+    if (Math.abs(diff) > hystThreshold) {
+      hystFiltered = rawVal - Math.sign(diff) * hystThreshold;
+    }
+    return Math.round(hystFiltered);
   }
 
   function computeAutoBounds(minSpan = 20) {
@@ -474,6 +549,7 @@
           addLog(`Ошибка отправки ${cmd}: ${err.message}`);
         }
       }
+      await new Promise(r => setTimeout(r, 25));
     });
   }
 
@@ -497,8 +573,9 @@
         addLog(`Плата: ${line}`);
         continue;
       }
-      const val = parseInt(line, 10);
-      if (!Number.isNaN(val) && val >= 0 && val <= 4095) {
+      const rawVal = parseInt(line, 10);
+      if (!Number.isNaN(rawVal) && rawVal >= 0 && rawVal <= 4095) {
+        const val = applyHysteresis(rawVal);
         lastValue = val;
         if (!paused) {
           data.push(val);
@@ -506,14 +583,15 @@
           if (peakVal === null || val > peakVal) peakVal = val;
           if (minVal === null || val < minVal) minVal = val;
         }
-        updateMetrics(val);
+        updateMetrics(val, rawVal);
       }
     }
   }
 
-  function updateMetrics(val) {
+  function updateMetrics(val, rawVal = val) {
     $('valNow').textContent = val;
-    $('valVolt').textContent = ((val / 4095) * 3.3).toFixed(3) + ' В';
+    const volts = ((val / 4095) * 3.3).toFixed(3) + ' В';
+    $('valVolt').textContent = hystThreshold > 0 ? `${volts} | сырой: ${rawVal}` : volts;
     const delta = val - baseline;
     $('valDelta').textContent = (delta >= 0 ? '+' : '') + delta;
     $('valBase').textContent = 'База: ' + baseline;
@@ -539,6 +617,7 @@
       device.addEventListener('gattserverdisconnected', () => {
         rxChar = null;
         txChar = null;
+        hystFiltered = null;
         setConnectedUI(false);
         addLog('Устройство отключено (перешло в сон).');
       });
@@ -552,7 +631,11 @@
       txChar.addEventListener('characteristicvaluechanged', onNotify);
 
       setConnectedUI(true, device.name);
-      addLog('Подключено! Поток данных запущен.');
+      addLog('Подключено! Синхронизация настроек...');
+      sendCmd('G:' + currentGain);
+      sendCmd('W:' + currentWave);
+      sendCmd('S:' + currentSym);
+      sendCmd('F:' + currentFreq);
     } catch (err) {
       addLog('Отмена / ошибка BLE: ' + err.message);
     }
@@ -573,16 +656,60 @@
   $('gainGrid').addEventListener('click', e => {
     const btn = e.target.closest('button[data-gain]');
     if (!btn) return;
-    const g = btn.dataset.gain;
+    currentGain = parseInt(btn.dataset.gain, 10);
     $('gainGrid').querySelectorAll('button').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
-    $('gainLabel').textContent = 'x' + g;
-    sendCmd('G:' + g);
+    $('gainLabel').textContent = 'x' + currentGain;
+    sendCmd('G:' + currentGain);
+  });
+
+  // Waveform buttons
+  $('waveGrid').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-wave]');
+    if (!btn) return;
+    currentWave = parseInt(btn.dataset.wave, 10);
+    $('waveGrid').querySelectorAll('button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    $('waveLabel').textContent = WAVE_NAMES[currentWave] || 'Меандр';
+    $('symHint').textContent = WAVE_SYM_HINTS[currentWave] || 'Асимметрия / скважность';
+    sendCmd('W:' + currentWave);
+  });
+
+  // Wave symmetry slider
+  $('symSlider').addEventListener('input', e => {
+    currentSym = parseInt(e.target.value, 10);
+    $('symLabel').textContent = currentSym + '%';
+  });
+  $('symSlider').addEventListener('change', e => {
+    currentSym = parseInt(e.target.value, 10);
+    $('symLabel').textContent = currentSym + '%';
+    sendCmd('S:' + currentSym);
+  });
+
+  // Signal hysteresis (deadband)
+  function applyHystUI(val) {
+    hystThreshold = Math.max(0, Math.min(50, parseInt(val, 10) || 0));
+    $('hystSlider').value = hystThreshold;
+    $('hystLabel').textContent = hystThreshold === 0 ? 'Выкл (0)' : `±${hystThreshold} ADC`;
+    $('hystPresets').querySelectorAll('button').forEach(b => {
+      b.classList.toggle('active', parseInt(b.dataset.hyst, 10) === hystThreshold);
+    });
+    if (hystThreshold === 0) hystFiltered = null;
+  }
+
+  $('hystPresets').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-hyst]');
+    if (!btn) return;
+    applyHystUI(btn.dataset.hyst);
+  });
+  $('hystSlider').addEventListener('input', e => {
+    applyHystUI(e.target.value);
   });
 
   // Frequency controls
   function applyFreqUI(freq, send = true) {
     freq = Math.max(0, Math.min(40000, parseInt(freq, 10) || 0));
+    currentFreq = freq;
     $('freqLabel').textContent = freq === 0 ? 'ВЫКЛ (0 Гц)' : freq.toLocaleString('ru-RU') + ' Гц';
     $('freqInput').value = freq;
     if (freq >= 1000) $('freqSlider').value = freq;
@@ -669,6 +796,7 @@
     peakVal = null;
     minVal = null;
     baseline = 0;
+    hystFiltered = null;
     $('valPeak').textContent = '—';
     $('valMin').textContent = 'Мин: —';
     $('valBase').textContent = 'База: 0';
@@ -748,12 +876,15 @@
       ctx.stroke();
     }
 
-    if (scaleMode === 'locked') {
+    const badges = [];
+    if (scaleMode === 'locked') badges.push('🔒 ФИКС');
+    if (hystThreshold > 0) badges.push(`ГИСТ ±${hystThreshold}`);
+    if (badges.length > 0) {
       ctx.save();
       ctx.fillStyle = 'rgba(245, 158, 11, 0.9)';
       ctx.font = 'bold 11px sans-serif';
       ctx.textAlign = 'right';
-      ctx.fillText('🔒 ФИКС', w - 10, 16);
+      ctx.fillText(badges.join(' | '), w - 10, 16);
       ctx.restore();
     }
 
