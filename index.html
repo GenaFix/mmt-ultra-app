@@ -302,7 +302,7 @@
     <div class="toolbar">
       <button id="btnScale" class="active">Автомасштаб</button>
       <button id="btnLock">🔒 Фикс. шкалы</button>
-      <button id="btnSpeed">Скорость: Средне (2с)</button>
+      <button id="btnSpeed">Скорость: Средне (3с)</button>
       <button id="btnTare">Тара (0)</button>
       <button id="btnPause">Пауза</button>
       <button id="btnClear">Сброс</button>
@@ -441,6 +441,9 @@
   const UART_RX_CHAR = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
   const UART_TX_CHAR = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
 
+  const PKT_HDR_SAMPLES = 0xAA;
+  const PKT_HDR_BATTERY = 0xBB;
+
   const WAVE_NAMES = ['Меандр', 'Импульсы', 'Синус', 'Пила / Треугольник', 'Трапеция', 'Пачки'];
   const WAVE_SYM_HINTS = [
     'Скважность меандра (50% = классика)',
@@ -451,7 +454,7 @@
     'Заполнение пачки (импульсы / пауза)'
   ];
 
-  // Тестовый модельный сигнал для визуализации работы гистерезиса (диапазон 0..140 ADC)
+  // Тестовый модельный сигнал для предпросмотра гистерезиса
   const HYST_DEMO_RAW = (() => {
     const arr = [];
     const n = 150;
@@ -464,7 +467,6 @@
       } else if (i >= 104 && i < 120) {
         base = 108 - ((i - 104) / 16) * 74;
       }
-      // Детерминированная мелкая рябь (±5..6 ед.) + лёгкий всплеск в покое
       let jitter = Math.sin(i * 1.95) * 4.2 + Math.cos(i * 3.1) * 2.1;
       if (i === 24) jitter += 7;
       if (i === 134) jitter -= 6;
@@ -474,15 +476,19 @@
   })();
 
   let device = null;
+  let deviceName = 'MMT_nRF52840';
   let rxChar = null;
   let txChar = null;
   let rxBuffer = '';
   let writeQueue = Promise.resolve();
+  const textDecoder = new TextDecoder();
+  const textEncoder = new TextEncoder();
 
+  // Окна отображения под поток 100 Гц
   const SPEED_MODES = [
-    { label: 'Средне (2с)', points: 100 },
-    { label: 'Быстро (1.2с)', points: 60 },
-    { label: 'Медленно (5с)', points: 240 }
+    { label: 'Средне (3с)', points: 300 },
+    { label: 'Быстро (1.5с)', points: 150 },
+    { label: 'Медленно (6с)', points: 600 }
   ];
   let speedIdx = 0;
   let maxPoints = SPEED_MODES[0].points;
@@ -505,8 +511,16 @@
   let paused = false;
   let baseline = 0;
   let lastValue = null;
+  let lastRawValue = null;
   let peakVal = null;
   let minVal = null;
+
+  // Разгрузка DOM: цифры обновляем ~10 раз/сек, график — 60 fps
+  let metricsDirty = false;
+  let lastMetricsDomMs = 0;
+  let samplesInSec = 0;
+  let lastRateMs = performance.now();
+  let currentHz = 0;
 
   const $ = id => document.getElementById(id);
   const statusDot = $('statusDot');
@@ -518,6 +532,12 @@
   const btnScale = $('btnScale');
   const btnLock = $('btnLock');
   const lockAdjust = $('lockAdjust');
+  const elValNow = $('valNow');
+  const elValVolt = $('valVolt');
+  const elValDelta = $('valDelta');
+  const elValBase = $('valBase');
+  const elValPeak = $('valPeak');
+  const elValMin = $('valMin');
 
   function addLog(msg) {
     const t = new Date().toLocaleTimeString('ru-RU', { hour12: false });
@@ -536,11 +556,16 @@
   }
 
   function setConnectedUI(connected, name = '') {
+    if (name) deviceName = name;
     statusDot.classList.toggle('on', connected);
-    statusText.textContent = connected ? `Подключено: ${name || 'MMT_nRF52840'}` : 'Отключено';
+    statusText.textContent = connected ? `Подключено: ${deviceName}` : 'Отключено';
     btnConnect.textContent = connected ? 'Отключить' : 'Подключить BLE';
     btnConnect.className = connected ? 'danger' : 'primary';
-    if (!connected) resetBatteryUI();
+    if (!connected) {
+      currentHz = 0;
+      samplesInSec = 0;
+      resetBatteryUI();
+    }
   }
 
   function applyHysteresis(rawVal) {
@@ -556,9 +581,15 @@
   }
 
   function computeAutoBounds(minSpan = 20) {
-    if (data.length === 0) return { yMin: 0, yMax: 4095 };
-    let lo = Math.min(...data);
-    let hi = Math.max(...data);
+    const len = data.length;
+    if (len === 0) return { yMin: 0, yMax: 4095 };
+    let lo = 4095;
+    let hi = 0;
+    for (let i = 0; i < len; i++) {
+      const v = data[i];
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
     const pad = Math.max(15, (hi - lo) * 0.18);
     let yMin = Math.max(0, Math.floor(lo - pad));
     let yMax = Math.min(4095, Math.ceil(hi + pad));
@@ -634,7 +665,7 @@
       addLog(`Не подключено (команда ${cmd} не отправлена)`);
       return;
     }
-    const bytes = new TextEncoder().encode(cmd + '\n');
+    const bytes = textEncoder.encode(cmd + '\n');
     writeQueue = writeQueue.then(async () => {
       try {
         if (rxChar.writeValueWithoutResponse) {
@@ -651,12 +682,67 @@
           addLog(`Ошибка отправки ${cmd}: ${err.message}`);
         }
       }
-      await new Promise(r => setTimeout(r, 25));
+      await new Promise(r => setTimeout(r, 20));
     });
   }
 
+  function handleIncomingSample(rawVal) {
+    samplesInSec++;
+    const val = applyHysteresis(rawVal);
+    lastValue = val;
+    lastRawValue = rawVal;
+    if (!paused) {
+      data.push(val);
+      if (data.length > maxPoints) {
+        data.splice(0, data.length - maxPoints);
+      }
+      if (peakVal === null || val > peakVal) peakVal = val;
+      if (minVal === null || val < minVal) minVal = val;
+    }
+    metricsDirty = true;
+  }
+
+  function flushMetricsDOM() {
+    if (lastValue === null) return;
+    elValNow.textContent = lastValue;
+    const volts = ((lastValue / 4095) * 3.3).toFixed(3) + ' В';
+    elValVolt.textContent = hystThreshold > 0 ? `${volts} | сырой: ${lastRawValue}` : volts;
+    const delta = lastValue - baseline;
+    elValDelta.textContent = (delta >= 0 ? '+' : '') + delta;
+    elValBase.textContent = 'База: ' + baseline;
+    elValPeak.textContent = peakVal !== null ? peakVal : '—';
+    elValMin.textContent = 'Мин: ' + (minVal !== null ? minVal : '—');
+    metricsDirty = false;
+  }
+
   function onNotify(event) {
-    const chunk = new TextDecoder().decode(event.target.value);
+    const dv = event.target.value;
+    if (!dv || dv.byteLength < 2) return;
+
+    const hdr = dv.getUint8(0);
+
+    // Быстрый бинарный пакет точек (0xAA, count, u16_le...)
+    if (hdr === PKT_HDR_SAMPLES) {
+      const count = dv.getUint8(1);
+      if (dv.byteLength >= 2 + count * 2) {
+        for (let i = 0; i < count; i++) {
+          const rawVal = dv.getUint16(2 + i * 2, true);
+          if (rawVal <= 4095) handleIncomingSample(rawVal);
+        }
+      }
+      return;
+    }
+
+    // Бинарный пакет батареи (0xBB, mV_u16_le, pct_u8)
+    if (hdr === PKT_HDR_BATTERY && dv.byteLength >= 4) {
+      const mv = dv.getUint16(1, true);
+      const pct = dv.getUint8(3);
+      updateBattery(mv / 1000, pct);
+      return;
+    }
+
+    // Запасная совместимость со старой текстовой прошивкой
+    const chunk = textDecoder.decode(dv);
     rxBuffer += chunk;
     const lines = rxBuffer.split(/\r?\n/);
     rxBuffer = lines.pop();
@@ -677,28 +763,9 @@
       }
       const rawVal = parseInt(line, 10);
       if (!Number.isNaN(rawVal) && rawVal >= 0 && rawVal <= 4095) {
-        const val = applyHysteresis(rawVal);
-        lastValue = val;
-        if (!paused) {
-          data.push(val);
-          while (data.length > maxPoints) data.shift();
-          if (peakVal === null || val > peakVal) peakVal = val;
-          if (minVal === null || val < minVal) minVal = val;
-        }
-        updateMetrics(val, rawVal);
+        handleIncomingSample(rawVal);
       }
     }
-  }
-
-  function updateMetrics(val, rawVal = val) {
-    $('valNow').textContent = val;
-    const volts = ((val / 4095) * 3.3).toFixed(3) + ' В';
-    $('valVolt').textContent = hystThreshold > 0 ? `${volts} | сырой: ${rawVal}` : volts;
-    const delta = val - baseline;
-    $('valDelta').textContent = (delta >= 0 ? '+' : '') + delta;
-    $('valBase').textContent = 'База: ' + baseline;
-    $('valPeak').textContent = peakVal !== null ? peakVal : '—';
-    $('valMin').textContent = 'Мин: ' + (minVal !== null ? minVal : '—');
   }
 
   async function connectBLE() {
@@ -720,6 +787,7 @@
         rxChar = null;
         txChar = null;
         hystFiltered = null;
+        rxBuffer = '';
         setConnectedUI(false);
         addLog('Устройство отключено (перешло в сон).');
       });
@@ -732,8 +800,10 @@
       await txChar.startNotifications();
       txChar.addEventListener('characteristicvaluechanged', onNotify);
 
-      setConnectedUI(true, device.name);
-      addLog('Подключено! Синхронизация настроек...');
+      samplesInSec = 0;
+      lastRateMs = performance.now();
+      setConnectedUI(true, device.name || 'MMT_nRF52840');
+      addLog('Подключено! Бинарный поток 100 Гц запущен.');
       sendCmd('G:' + currentGain);
       sendCmd('W:' + currentWave);
       sendCmd('S:' + currentSym);
@@ -887,7 +957,6 @@
       filt[i] = f;
     }
 
-    // Полупрозрачный жёлтый коридор мёртвой зоны (±hystThreshold)
     if (hystThreshold > 0) {
       hCtx.fillStyle = 'rgba(245, 158, 11, 0.18)';
       hCtx.beginPath();
@@ -905,7 +974,6 @@
       hCtx.closePath();
       hCtx.fill();
 
-      // Границы коридора
       hCtx.strokeStyle = 'rgba(245, 158, 11, 0.45)';
       hCtx.lineWidth = 1;
       hCtx.setLineDash([3, 3]);
@@ -928,7 +996,6 @@
       hCtx.setLineDash([]);
     }
 
-    // Исходный «сырой» зашумлённый сигнал
     hCtx.strokeStyle = 'rgba(148, 163, 184, 0.52)';
     hCtx.lineWidth = 1.2;
     hCtx.beginPath();
@@ -940,7 +1007,6 @@
     }
     hCtx.stroke();
 
-    // Итоговый сглаженный сигнал после гистерезиса
     hCtx.strokeStyle = '#38bdf8';
     hCtx.lineWidth = 2.2;
     hCtx.lineJoin = 'round';
@@ -991,6 +1057,7 @@
     });
     if (hystThreshold === 0) hystFiltered = null;
     drawHystPreview();
+    metricsDirty = true;
   }
 
   $('hystPresets').addEventListener('click', e => {
@@ -1076,7 +1143,7 @@
   $('btnTare').addEventListener('click', () => {
     if (lastValue !== null) {
       baseline = lastValue;
-      updateMetrics(lastValue);
+      flushMetricsDOM();
       addLog(`Установлена тара (база): ${baseline}`);
     }
   });
@@ -1093,9 +1160,9 @@
     minVal = null;
     baseline = 0;
     hystFiltered = null;
-    $('valPeak').textContent = '—';
-    $('valMin').textContent = 'Мин: —';
-    $('valBase').textContent = 'База: 0';
+    elValPeak.textContent = '—';
+    elValMin.textContent = 'Мин: —';
+    elValBase.textContent = 'База: 0';
   });
 
   // Canvas chart rendering
@@ -1125,7 +1192,21 @@
   window.addEventListener('resize', resizeCanvases);
   resizeCanvases();
 
-  function draw() {
+  function draw(now) {
+    // Обновляем DOM-метрики не чаще 10 раз в секунду
+    if (metricsDirty && (now - lastMetricsDomMs >= 100)) {
+      lastMetricsDomMs = now;
+      flushMetricsDOM();
+    }
+
+    // Раз в секунду показываем фактическую частоту приходящего потока
+    if (rxChar && (now - lastRateMs >= 1000)) {
+      currentHz = Math.round((samplesInSec * 1000) / (now - lastRateMs));
+      samplesInSec = 0;
+      lastRateMs = now;
+      statusText.textContent = `Подключено: ${deviceName} • ${currentHz} Гц`;
+    }
+
     const w = canvas.clientWidth;
     const h = canvas.clientHeight;
     ctx.clearRect(0, 0, w, h);
@@ -1143,9 +1224,9 @@
     currentYMax = yMax;
 
     const plotH = h - 28;
-    const valToY = v => 14 + plotH * (1 - Math.max(0, Math.min(1, (v - yMin) / (yMax - yMin))));
+    const spanY = Math.max(1, yMax - yMin);
+    const valToY = v => 14 + plotH * (1 - Math.max(0, Math.min(1, (v - yMin) / spanY)));
 
-    // Коридор гистерезиса вокруг текущего уровня на основном графике
     if (hystThreshold > 0 && hystFiltered !== null && data.length > 0) {
       const yTop = valToY(hystFiltered + hystThreshold);
       const yBot = valToY(hystFiltered - hystThreshold);
@@ -1173,7 +1254,7 @@
 
     for (let i = 0; i <= 4; i++) {
       const y = 14 + plotH * (i / 4);
-      const val = Math.round(yMax - (yMax - yMin) * (i / 4));
+      const val = Math.round(yMax - spanY * (i / 4));
       ctx.beginPath();
       ctx.moveTo(42, y);
       ctx.lineTo(w - 8, y);
@@ -1193,13 +1274,15 @@
       ctx.restore();
     }
 
-    if (data.length > 1) {
+    const len = data.length;
+    if (len > 1) {
       ctx.strokeStyle = '#38bdf8';
       ctx.lineWidth = 2.2;
       ctx.beginPath();
       const plotW = w - 50;
-      for (let i = 0; i < data.length; i++) {
-        const x = 42 + (i / (maxPoints - 1)) * plotW;
+      const denom = Math.max(1, maxPoints - 1);
+      for (let i = 0; i < len; i++) {
+        const x = 42 + (i / denom) * plotW;
         const y = valToY(data[i]);
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
